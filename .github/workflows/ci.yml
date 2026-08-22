@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout ufsr-utils
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: src/go.sum
+
+      - name: Generate test fixture
+        run: make testdata
+
+      - name: Test
+        working-directory: src
+        env:
+          GOWORK: off
+        run: go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... -coverprofile=coverage.out -covermode=atomic
+
+      - name: Check coverage
+        working-directory: src
+        run: |
+          pct=$(go tool cover -func=coverage.out | tail -1 | awk '{print $3}' | tr -d '%')
+          echo "total coverage: ${pct}%"
+          awk "BEGIN { exit !(${pct} >= 100) }"
+
+  build:
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      matrix:
+        goos: [linux, darwin]
+        goarch: [amd64, arm64]
+    steps:
+      - name: Checkout ufsr-utils
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build binaries
+        working-directory: src
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          GOWORK: off
+        run: |
+          VERSION=$(tr -d '[:space:]' < ../VERSION)
+          mkdir -p dist
+          for cmd in ufsr ufcat ufls; do
+            GOOS=$GOOS GOARCH=$GOARCH go build -trimpath \
+              -ldflags="-s -w -X github.com/raidkon-world/ufsr-utils/version.Version=${VERSION}" \
+              -o "dist/${cmd}-${GOOS}-${GOARCH}" \
+              "./cmd/${cmd}"
+          done
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ufsr-utils-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: src/dist/*
+          if-no-files-found: error
+
+  release:
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout ufsr-utils
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and tag
+        id: meta
+        run: |
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid VERSION: ${VERSION}" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          git fetch --tags --force
+          if git rev-parse "${TAG}" >/dev/null 2>&1; then
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            echo "tag ${TAG} already exists — release skipped"
+          else
+            echo "skip=false" >> "${GITHUB_OUTPUT}"
+            echo "will release ${TAG}"
+          fi
+
+      - name: Setup Go
+        if: steps.meta.outputs.skip == 'false'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build release archives
+        if: steps.meta.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          GOWORK: off
+        run: |
+          set -euo pipefail
+          ROOT="${GITHUB_WORKSPACE}"
+          OUT="${ROOT}/release-assets"
+          LDFLAGS="-s -w -X github.com/raidkon-world/ufsr-utils/version.Version=${VERSION}"
+          mkdir -p "${OUT}"
+          cd "${ROOT}/src"
+          for goos in linux darwin; do
+            for goarch in amd64 arm64; do
+              bundle="ufsr-utils_${VERSION}_${goos}_${goarch}"
+              dir="${OUT}/${bundle}"
+              mkdir -p "${dir}"
+              for cmd in ufsr ufcat ufls; do
+                GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+                  -ldflags="${LDFLAGS}" \
+                  -o "${dir}/${cmd}" "./cmd/${cmd}"
+              done
+              tar -C "${OUT}" -czf "${OUT}/${bundle}.tar.gz" "${bundle}"
+              rm -rf "${dir}"
+            done
+          done
+          (cd "${OUT}" && sha256sum *.tar.gz > SHA256SUMS)
+
+      - name: Publish GitHub release
+        if: steps.meta.outputs.skip == 'false'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*
+          fail_on_unmatched_files: true
