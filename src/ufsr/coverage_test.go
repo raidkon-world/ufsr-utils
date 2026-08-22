@@ -144,6 +144,21 @@ func TestCollectHostSourceWithPrefix(t *testing.T) {
 	}
 }
 
+func TestCollectHostSourceSingleFileWithPrefix(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "only.txt")
+	if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reg := &dirRegistry{entries: []registryItem{{path: "", dir: true, mode: 0o755}}}
+	var pending []hostPending
+	if err := collectHostSource(reg, &pending, f, "pre"); err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].internal != "pre/only.txt" {
+		t.Fatalf("pending: %#v", pending)
+	}
+}
+
 func TestCreateIntegration(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("A"), 0o644); err != nil {
@@ -714,6 +729,30 @@ func TestExtractAllTypeErrors(t *testing.T) {
 	archiveWriteFile = func(string, []byte, os.FileMode) error { return errors.New("write fail") }
 	if err := Extract(archive, t.TempDir()); err == nil {
 		t.Fatal("expected file write fail")
+	}
+	archiveWriteFile = oldWrite
+
+	listArchive = func(path string) ([]Entry, error) {
+		all, err := List(path)
+		if err != nil {
+			return nil, err
+		}
+		var files []Entry
+		for _, e := range all {
+			if e.Type == TypeFile {
+				files = append(files, e)
+			}
+		}
+		return files, nil
+	}
+	archiveMkdirAll = func(path string, perm os.FileMode) error {
+		if filepath.Base(path) == "d" && perm == 0o755 {
+			return errors.New("file parent mkdir fail")
+		}
+		return os.MkdirAll(path, perm)
+	}
+	if err := Extract(archive, t.TempDir()); err == nil {
+		t.Fatal("expected file parent mkdir fail")
 	}
 }
 
