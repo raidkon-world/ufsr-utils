@@ -54,13 +54,13 @@ func TestCreateViaGoSingleFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "sub", "out.ufsr")
-	if err := createViaGo(archive, src); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, src); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestCreateViaGoMissingSource(t *testing.T) {
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), "/no/such/file"); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), "/no/such/file"); err == nil {
 		t.Fatal("expected error")
 	}
 }
@@ -74,7 +74,7 @@ func TestCreateViaGoSymlinkAndTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "tree.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -178,7 +178,7 @@ func TestCreateIntegration(t *testing.T) {
 	}
 
 	archive := filepath.Join(t.TempDir(), "full.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 	if err := Create(archive+".copy.ufsr", root); err != nil {
@@ -225,7 +225,7 @@ func TestCreateViaGoDirectoryTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "tree.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 	data, err := Cat(archive, "nested/f.txt")
@@ -244,7 +244,7 @@ func TestCreateViaGoTopLevelSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "sym.ufsr")
-	if err := createViaGo(archive, link); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, link); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -259,7 +259,7 @@ func TestCreateViaGoBrokenSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	archiveReadlink = func(string) (string, error) { return "", errors.New("readlink fail") }
-	if err := createViaGo(filepath.Join(t.TempDir(), "x.ufsr"), link); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "x.ufsr"), link); err == nil {
 		t.Fatal("expected readlink error")
 	}
 }
@@ -270,7 +270,7 @@ func TestCreateViaGoFromFileError(t *testing.T) {
 	archiveFromFile = func(string, string, bool) (*ufsrfs.UfsrFs, error) {
 		return nil, errors.New("from file fail")
 	}
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), t.TempDir()); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), t.TempDir()); err == nil {
 		t.Fatal("expected fromFile error")
 	}
 }
@@ -300,7 +300,7 @@ func TestCatDirectoryAndExtractFull(t *testing.T) {
 	}
 
 	archive := filepath.Join(t.TempDir(), "full.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -478,13 +478,13 @@ func TestArchiveIOHookErrors(t *testing.T) {
 	})
 
 	archiveMkdirAll = func(string, os.FileMode) error { return errors.New("mkdir fail") }
-	if err := createViaGo(filepath.Join(t.TempDir(), "sub", "a.ufsr"), t.TempDir()); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "sub", "a.ufsr"), t.TempDir()); err == nil {
 		t.Fatal("expected mkdir fail")
 	}
 	archiveMkdirAll = oldMkdir
 
 	archiveWriteFile = func(string, []byte, os.FileMode) error { return errors.New("write fail") }
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), t.TempDir()); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), t.TempDir()); err == nil {
 		t.Fatal("expected write fail")
 	}
 	archiveWriteFile = oldWrite
@@ -500,13 +500,13 @@ func TestArchiveIOHookErrors(t *testing.T) {
 		}
 		return os.ReadFile(path)
 	}
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), f); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), f); err == nil {
 		t.Fatal("expected read fail")
 	}
 	archiveReadFile = oldRead
 
 	archiveLstat = func(string) (os.FileInfo, error) { return nil, errors.New("lstat fail") }
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), f); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), f); err == nil {
 		t.Fatal("expected lstat fail")
 	}
 	archiveLstat = oldLstat
@@ -514,13 +514,13 @@ func TestArchiveIOHookErrors(t *testing.T) {
 	archiveWalkDir = func(_ string, fn fs.WalkDirFunc) error {
 		return fn("", nil, errors.New("walk err"))
 	}
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), src); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), src); err == nil {
 		t.Fatal("expected walk err")
 	}
 	archiveWalkDir = func(root string, fn fs.WalkDirFunc) error {
 		return fn(filepath.Join(root, "x"), brokenDirEntry{}, nil)
 	}
-	if err := createViaGo(filepath.Join(t.TempDir(), "b.ufsr"), src); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "b.ufsr"), src); err == nil {
 		t.Fatal("expected info err")
 	}
 	archiveWalkDir = oldWalk
@@ -602,7 +602,7 @@ func TestExtractMemberErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "ex.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -653,7 +653,7 @@ func TestCreateViaGoHookFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	putArchiveContent = func(*ufsrfs.UfsrFs, string, string) *int { return nil }
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), f); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), f); err == nil {
 		t.Fatal("expected put fail")
 	}
 
@@ -663,12 +663,12 @@ func TestCreateViaGoHookFailures(t *testing.T) {
 	}
 	putArchiveContent = oldPut
 	symlinkArchive = func(*ufsrfs.UfsrFs, string, string) *bool { return nil }
-	if err := createViaGo(filepath.Join(t.TempDir(), "b.ufsr"), link); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "b.ufsr"), link); err == nil {
 		t.Fatal("expected symlink fail")
 	}
 
 	archiveAbs = func(string) (string, error) { return "", errors.New("abs fail") }
-	if err := createViaGo(filepath.Join(t.TempDir(), "c.ufsr"), f); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "c.ufsr"), f); err == nil {
 		t.Fatal("expected abs fail")
 	}
 }
@@ -685,7 +685,7 @@ func TestExtractAllTypeErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "all.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -878,7 +878,7 @@ func TestExtractSelectedMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "ex2.ufsr")
-	if err := createViaGo(archive, root); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, root); err != nil {
 		t.Fatal(err)
 	}
 
@@ -944,7 +944,7 @@ func TestCreateViaGoPendingSymlinkFail(t *testing.T) {
 	if err := os.Symlink("t.txt", filepath.Join(root, "lnk")); err != nil {
 		t.Fatal(err)
 	}
-	if err := createViaGo(filepath.Join(t.TempDir(), "fail.ufsr"), root); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "fail.ufsr"), root); err == nil {
 		t.Fatal("expected symlink fail in pending phase")
 	}
 }
@@ -958,7 +958,7 @@ func TestCreateViaGoPendingPutFail(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("f"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := createViaGo(filepath.Join(t.TempDir(), "fail.ufsr"), root); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "fail.ufsr"), root); err == nil {
 		t.Fatal("expected put fail in pending phase")
 	}
 }
@@ -978,7 +978,7 @@ func TestCollectHostSourceSingleFileSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "sym.ufsr")
-	if err := createViaGo(archive, link); err != nil {
+	if err := createViaGo(CreateOptions{}, archive, link); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -996,7 +996,7 @@ func TestCreateViaGoAbsFailOnSource(t *testing.T) {
 	oldAbs := archiveAbs
 	t.Cleanup(func() { archiveAbs = oldAbs })
 	archiveAbs = func(string) (string, error) { return "", fmt.Errorf("abs") }
-	if err := createViaGo(filepath.Join(t.TempDir(), "a.ufsr"), "."); err == nil {
+	if err := createViaGo(CreateOptions{}, filepath.Join(t.TempDir(), "a.ufsr"), "."); err == nil {
 		t.Fatal("expected abs error")
 	}
 }

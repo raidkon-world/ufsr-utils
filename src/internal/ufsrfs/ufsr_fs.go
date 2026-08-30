@@ -9,6 +9,7 @@ import (
 	"time"
 
 	ufs "github.com/raidkon-world/ufsr-utils/internal/unifiedfs"
+	"github.com/raidkon-world/ufsr-utils/internal/codec"
 	"github.com/raidkon-world/ufsr-utils/internal/stream"
 )
 
@@ -21,6 +22,8 @@ type UfsrFs struct {
 	superblock   Superblock
 	clusters     ClustersBlock
 	indexTrusted bool
+	writeCodec   *codec.EncodeOptions
+	readCodec    *codec.DecodeOptions
 }
 
 func FromFile(path string, mount string, allowWrite bool) (*UfsrFs, error) {
@@ -42,6 +45,9 @@ func FromFile(path string, mount string, allowWrite bool) (*UfsrFs, error) {
 	}
 	return u, nil
 }
+
+func (this *UfsrFs) SetWriteCodec(opts *codec.EncodeOptions) { this.writeCodec = opts }
+func (this *UfsrFs) SetReadCodec(opts *codec.DecodeOptions)   { this.readCodec = opts }
 
 func (this *UfsrFs) bootstrap() error {
 	if this.image.Size() < superblockSize {
@@ -99,7 +105,10 @@ func (this *UfsrFs) resolve(internal string) *ResolvedEntry {
 		}
 	}
 	if entry != nil && entry.IsSymlink() && entry.SymlinkTarget == nil {
-		target := ReadPayload(this.image, this.clusters, entry.ContentOffset, int(entry.Size))
+		target, err := ReadPayload(this.image, this.clusters, entry.ContentOffset, int(entry.Size), this.readCodec)
+		if err != nil {
+			return nil
+		}
 		entry.SymlinkTarget = &target
 	}
 	return entry
@@ -187,7 +196,10 @@ func (this *UfsrFs) GetContent(path string, option *ufs.ReadOption) *string {
 	if entry == nil || entry.IsDir() {
 		return nil
 	}
-	content := ReadPayload(this.image, this.clusters, entry.ContentOffset, int(entry.Size))
+	content, err := ReadPayload(this.image, this.clusters, entry.ContentOffset, int(entry.Size), this.readCodec)
+	if err != nil {
+		return nil
+	}
 	if option != nil {
 		if option.Offset > 0 {
 			if int(option.Offset) >= len(content) {
@@ -218,7 +230,10 @@ func (this *UfsrFs) PutContent(path string, data string, option *ufs.WriteOption
 	if option != nil && option.Mode == ufs.WriteModeAppend {
 		entry := this.resolve(internal)
 		if entry != nil && (entry.IsFile() || entry.IsSymlink()) {
-			existing := ReadPayload(this.image, this.clusters, entry.ContentOffset, int(entry.Size))
+			existing, err := ReadPayload(this.image, this.clusters, entry.ContentOffset, int(entry.Size), this.readCodec)
+			if err != nil {
+				return nil
+			}
 			payload = existing + data
 		}
 	}
@@ -230,7 +245,7 @@ func (this *UfsrFs) PutContent(path string, data string, option *ufs.WriteOption
 }
 
 func (this *UfsrFs) putContentInternal(internal string, payload string) (int, bool) {
-	mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+	mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 	entry := this.resolve(internal)
 	if entry == nil {
 		if !this.ensureParentDirs(internal) {
@@ -254,7 +269,7 @@ func (this *UfsrFs) ensureParentDirs(internal string) bool {
 		if !this.ensureParentDirs(parent) {
 			return false
 		}
-		mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+		mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 		if err := mutator.CreateEntry(parent, childTypeDir, 0o755, 0, 0, nil); err != nil {
 			return false
 		}
@@ -284,7 +299,11 @@ func (this *UfsrFs) Open(path string, mode string, option *ufs.OpenOption) strea
 		if entry == nil {
 			return ""
 		}
-		return ReadPayloadRange(this.image, this.clusters, entry.ContentOffset, int(entry.Size), offset, length)
+		s, err := ReadPayloadRange(this.image, this.clusters, entry.ContentOffset, int(entry.Size), offset, length, this.readCodec)
+		if err != nil {
+			return ""
+		}
+		return s
 	}
 	if isReadOnlyMode(mode) || !this.allowWrite {
 		if entry == nil {
@@ -409,7 +428,7 @@ func (this *UfsrFs) Unlink(path string, context stream.Interface) *bool {
 	if entry == nil || entry.IsDir() {
 		return nil
 	}
-	mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+	mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 	if err := mutator.DeleteEntry(*entry); err != nil {
 		v := false
 		return &v
@@ -438,7 +457,7 @@ func (this *UfsrFs) Mkdir(path string, option *ufs.DirOption) *bool {
 		}
 		recursive = option.Recursive
 	}
-	mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+	mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 	if err := mutator.EnsureDirectory(internal, mode, recursive); err != nil {
 		v := false
 		return &v
@@ -460,7 +479,7 @@ func (this *UfsrFs) Rmdir(path string, context stream.Interface) *bool {
 	if entry == nil || !entry.IsDir() {
 		return nil
 	}
-	mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+	mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 	if err := mutator.DeleteEntry(*entry); err != nil {
 		v := false
 		return &v
@@ -499,7 +518,7 @@ func (this *UfsrFs) RenameTo(path string, destination string, context stream.Int
 		v := false
 		return &v
 	}
-	mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+	mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 	if err := mutator.RenameEntry(*srcEntry, destInternal); err != nil {
 		v := false
 		return &v
@@ -540,7 +559,7 @@ func (this *UfsrFs) SymlinkTo(path string, target string) *bool {
 		v := false
 		return &v
 	}
-	mutator := NewImageMutator(this.image, this.superblock, this.clusters)
+	mutator := NewImageMutator(this.image, this.superblock, this.clusters).WithWriteCodec(this.writeCodec)
 	if err := mutator.CreateEntry(internal, childTypeSymlink, 0o777, 0, 0, []byte(target)); err != nil {
 		v := false
 		return &v

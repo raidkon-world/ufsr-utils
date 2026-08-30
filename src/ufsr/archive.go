@@ -34,6 +34,8 @@ var (
 	archiveFromFile  = func(path string, mount string, allowWrite bool) (*ufsrfs.UfsrFs, error) {
 		return ufsrfs.FromFile(path, mount, allowWrite)
 	}
+	archiveWalk = walk
+	archiveListWalk = walk
 	archiveAbs = filepath.Abs
 	listArchive  = func(path string) ([]Entry, error) { return List(path) }
 	archiveRel   = filepath.Rel
@@ -51,13 +53,18 @@ const defaultMount = ufsrfs.PackMount
 
 // Create packs files and directories into a new UFSR 0.0.1 image.
 func Create(archivePath string, sources ...string) error {
+	return CreateWith(CreateOptions{}, archivePath, sources...)
+}
+
+// CreateWith packs files using compression and/or encryption options.
+func CreateWith(opts CreateOptions, archivePath string, sources ...string) error {
 	if len(sources) == 0 {
 		return fmt.Errorf("no input paths")
 	}
-	return createViaGo(archivePath, sources...)
+	return createViaGo(opts, archivePath, sources...)
 }
 
-func createViaGo(archivePath string, sources ...string) error {
+func createViaGo(opts CreateOptions, archivePath string, sources ...string) error {
 	dir := filepath.Dir(archivePath)
 	if dir != "." {
 		if err := archiveMkdirAll(dir, 0o755); err != nil {
@@ -80,7 +87,19 @@ func createViaGo(archivePath string, sources ...string) error {
 			return err
 		}
 	}
+	if err := applyCreateTransforms(reg, &pending, opts); err != nil {
+		return err
+	}
 	fsBackend.InitRegistryFiles(reg)
+
+	fsBackend, err = archiveFromFile(archivePath, defaultMount, true)
+	if err != nil {
+		return err
+	}
+	if opts.Compress != 0 || opts.Password != "" {
+		enc := encodeOpts(opts)
+		fsBackend.SetWriteCodec(&enc)
+	}
 
 	mount := defaultMount
 	for _, item := range pending {
@@ -94,6 +113,31 @@ func createViaGo(archivePath string, sources ...string) error {
 				return fmt.Errorf("write %s", item.internal)
 			}
 		}
+	}
+	return nil
+}
+
+func applyCreateTransforms(reg *dirRegistry, pending *[]hostPending, opts CreateOptions) error {
+	if opts.Password == "" && opts.Compress == 0 {
+		return nil
+	}
+	for i := range reg.entries {
+		if reg.entries[i].path == "" {
+			continue
+		}
+		stored, err := transformInternalPath(reg.entries[i].path, opts)
+		if err != nil {
+			return err
+		}
+		reg.entries[i].path = stored
+	}
+	for i := range *pending {
+		item := &(*pending)[i]
+		stored, err := transformInternalPath(item.internal, opts)
+		if err != nil {
+			return err
+		}
+		item.internal = stored
 	}
 	return nil
 }
@@ -216,36 +260,60 @@ func ensureRegistryParents(reg *dirRegistry, internal string) {
 }
 
 func openArchive(archivePath string) (*ufsrfs.UfsrFs, error) {
-	return archiveFromFile(archivePath, defaultMount, false)
+	return openArchiveWith(OpenOptions{}, archivePath)
+}
+
+func openArchiveWith(opts OpenOptions, archivePath string) (*ufsrfs.UfsrFs, error) {
+	fsBackend, err := archiveFromFile(archivePath, defaultMount, false)
+	if err != nil {
+		return nil, err
+	}
+	dec := decodeOpts(opts)
+	fsBackend.SetReadCodec(&dec)
+	return fsBackend, nil
 }
 
 // List returns all entries in the archive (recursive).
 func List(archivePath string) ([]Entry, error) {
-	fsBackend, err := openArchive(archivePath)
+	return ListWith(OpenOptions{}, archivePath)
+}
+
+// ListWith returns archive entries, decrypting names when a password is set.
+func ListWith(opts OpenOptions, archivePath string) ([]Entry, error) {
+	fsBackend, err := openArchiveWith(opts, archivePath)
 	if err != nil {
 		return nil, err
 	}
 	var out []Entry
-	err = walk(fsBackend, fsBackend.GetRootDir(), "", &out)
-	return out, err
+	if err := archiveWalk(fsBackend, fsBackend.GetRootDir(), "", &out); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		name, err := revealEntryName(out[i].Name, opts)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Name = name
+	}
+	return out, nil
 }
 
 // Cat reads one member and returns its bytes.
 func Cat(archivePath, member string) ([]byte, error) {
-	fsBackend, err := openArchive(archivePath)
+	return CatWith(OpenOptions{}, archivePath, member)
+}
+
+// CatWith reads one member, decrypting/decompressing when needed.
+func CatWith(opts OpenOptions, archivePath, member string) ([]byte, error) {
+	fsBackend, err := openArchiveWith(opts, archivePath)
 	if err != nil {
 		return nil, err
 	}
-	member = strings.TrimPrefix(normArchivePath(member), "/")
-	p := fsBackend.GetRootDir() + "/" + member
-	info := fsBackend.GetInfo(p)
-	if info == nil || !info.Exists() {
-		return nil, fmt.Errorf("%s: not found in archive", member)
+	storedMember, err := lookupStoredMember(fsBackend, opts, member)
+	if err != nil {
+		return nil, err
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("%s: is a directory", member)
-	}
-	content := catGetContent(fsBackend, p)
+	content := catGetContent(fsBackend, storedMember)
 	if content == nil {
 		return nil, fmt.Errorf("%s: cannot read", member)
 	}
@@ -255,11 +323,16 @@ func Cat(archivePath, member string) ([]byte, error) {
 // Extract writes archive members into destDir.
 // When members is empty, everything is extracted.
 func Extract(archivePath, destDir string, members ...string) error {
+	return ExtractWith(OpenOptions{}, archivePath, destDir, members...)
+}
+
+// ExtractWith unpacks archive members, decrypting/decompressing when needed.
+func ExtractWith(opts OpenOptions, archivePath, destDir string, members ...string) error {
 	if err := archiveMkdirAll(destDir, 0o755); err != nil {
 		return err
 	}
 
-	all, err := listArchive(archivePath)
+	all, err := listArchiveWith(opts, archivePath)
 	if err != nil {
 		return err
 	}
@@ -275,7 +348,7 @@ func Extract(archivePath, destDir string, members ...string) error {
 		if len(filter) > 0 {
 			if _, ok := filter[ent.Name]; !ok {
 				continue
-		}
+			}
 		}
 		target := filepath.Join(destDir, filepath.FromSlash(ent.Name))
 		switch ent.Type {
@@ -292,7 +365,7 @@ func Extract(archivePath, destDir string, members ...string) error {
 				return err
 			}
 		case TypeFile:
-			data, err := Cat(archivePath, ent.Name)
+			data, err := CatWith(opts, archivePath, ent.Name)
 			if err != nil {
 				return err
 			}
@@ -305,6 +378,51 @@ func Extract(archivePath, destDir string, members ...string) error {
 		}
 	}
 	return nil
+}
+
+func listArchiveWith(opts OpenOptions, path string) ([]Entry, error) {
+	if opts.Password == "" {
+		return listArchive(path)
+	}
+	return ListWith(opts, path)
+}
+
+func lookupStoredMember(fsBackend *ufsrfs.UfsrFs, opts OpenOptions, member string) (string, error) {
+	member = strings.TrimPrefix(normArchivePath(member), "/")
+	p := fsBackend.GetRootDir() + "/" + member
+	info := fsBackend.GetInfo(p)
+	if info != nil && info.Exists() {
+		if info.IsDir() {
+			return "", fmt.Errorf("%s: is a directory", member)
+		}
+		return p, nil
+	}
+	if opts.Password == "" {
+		return "", fmt.Errorf("%s: not found in archive", member)
+	}
+	entries, err := walkStoredEntries(fsBackend)
+	if err != nil {
+		return "", err
+	}
+	for _, ent := range entries {
+		name, err := revealEntryName(ent.Name, opts)
+		if err != nil {
+			return "", err
+		}
+		if name == member {
+			if ent.Type == TypeDir {
+				return "", fmt.Errorf("%s: is a directory", member)
+			}
+			return fsBackend.GetRootDir() + "/" + ent.Name, nil
+		}
+	}
+	return "", fmt.Errorf("%s: not found in archive", member)
+}
+
+func walkStoredEntries(fsBackend *ufsrfs.UfsrFs) ([]Entry, error) {
+	var out []Entry
+	err := archiveListWalk(fsBackend, fsBackend.GetRootDir(), "", &out)
+	return out, err
 }
 
 // Walk calls fn for every archive entry.

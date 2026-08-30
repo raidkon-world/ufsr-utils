@@ -1,5 +1,11 @@
 package ufsrfs
 
+import (
+	"fmt"
+
+	"github.com/raidkon-world/ufsr-utils/internal/codec"
+)
+
 // Multi-page payload writer (parity with sdk/ts/src/ufsr/payloadWriter.ts).
 
 type pageAllocateFunc func(listType string, pageSize int) (int, error)
@@ -52,6 +58,20 @@ func planPayloadChain(clusters ClustersBlock, pageType int, dataLength int) Payl
 }
 
 func allocateAndWritePayload(
+	image *Image,
+	clusters ClustersBlock,
+	pageType int,
+	data []byte,
+	allocate pageAllocateFunc,
+	writeCodec *codec.EncodeOptions,
+) (PayloadPlan, error) {
+	if writeCodec != nil && (writeCodec.Compress != codec.CompressNone || writeCodec.Password != "") {
+		return allocateAndWriteEncodedPayload(image, clusters, pageType, data, allocate, writeCodec)
+	}
+	return allocateAndWriteRawPayload(image, clusters, pageType, data, allocate)
+}
+
+func allocateAndWriteRawPayload(
 	image *Image,
 	clusters ClustersBlock,
 	pageType int,
@@ -122,7 +142,97 @@ func allocateAndWritePayload(
 	}, nil
 }
 
-func writePayloadInPlace(image *Image, clusters ClustersBlock, entry ResolvedEntry, data []byte) error {
+func allocateAndWriteEncodedPayload(
+	image *Image,
+	clusters ClustersBlock,
+	pageType int,
+	data []byte,
+	allocate pageAllocateFunc,
+	writeCodec *codec.EncodeOptions,
+) (PayloadPlan, error) {
+	chain := planPayloadChain(clusters, pageType, len(data))
+	listType := "file"
+	if pageType == pageTypeDir {
+		listType = "dir"
+	}
+	clusterType := chain.ClusterType
+	pageSize := clusters.PageSizeBytes(pageType, clusterType)
+	headerSize := pageHeaderSize(pageType, clusters, false)
+	contHeader := pageHeaderSize(pageType, clusters, true)
+	contentCapFirst := pageSize - headerSize
+	contentCapCont := pageSize - contHeader
+
+	remaining := data
+	var envelopes [][]byte
+	for len(remaining) > 0 {
+		capacity := contentCapFirst
+		if len(envelopes) > 0 {
+			capacity = contentCapCont
+		}
+		chunkSize := len(remaining)
+		if max := codec.MaxLogicalChunk(capacity, *writeCodec); chunkSize > max {
+			chunkSize = max
+		}
+		for chunkSize > 0 {
+			env, err := codec.EncodePageChunk(remaining[:chunkSize], *writeCodec)
+			if err != nil {
+				return PayloadPlan{}, err
+			}
+			if len(env) <= capacity {
+				envelopes = append(envelopes, env)
+				remaining = remaining[chunkSize:]
+				break
+			}
+			chunkSize--
+		}
+		if chunkSize == 0 {
+			return PayloadPlan{}, fmt.Errorf("page chunk exceeds cluster capacity")
+		}
+	}
+
+	offsets := make([]int, 0, len(envelopes))
+	for i := 0; i < len(envelopes); i++ {
+		off, err := allocate(listType, pageSize)
+		if err != nil {
+			return PayloadPlan{}, err
+		}
+		offsets = append(offsets, off)
+	}
+
+	chainStart := offsets[0]
+	for i, env := range envelopes {
+		nextOff := 0
+		if i+1 < len(envelopes) {
+			nextOff = offsets[i+1]
+		}
+		var page []byte
+		var err error
+		if i == 0 {
+			page, err = encodeFirstPage(pageType, clusterType, clusters, nextOff, env)
+		} else {
+			page, err = encodeContinuationPage(chainStart, clusters, pageType, clusterType, nextOff, env)
+		}
+		if err != nil {
+			return PayloadPlan{}, err
+		}
+		if err := image.Write(offsets[i], page); err != nil {
+			return PayloadPlan{}, err
+		}
+	}
+
+	return PayloadPlan{
+		ClusterType: clusterType,
+		PageType:    pageType,
+		Pages:       uint16(len(envelopes)),
+		TotalBytes:  len(data),
+		PageOffsets: offsets,
+	}, nil
+}
+
+func writePayloadInPlace(image *Image, clusters ClustersBlock, entry ResolvedEntry, data []byte, writeCodec *codec.EncodeOptions) error {
+	if writeCodec != nil && (writeCodec.Compress != codec.CompressNone || writeCodec.Password != "") {
+		return fmt.Errorf("encoded payload rewrite in place is not supported")
+	}
 	cursor := entry.ContentOffset
 	remaining := data
 	for len(remaining) > 0 && cursor != 0 {
@@ -162,7 +272,27 @@ func rewriteExistingPayload(
 	pageType int,
 	data []byte,
 	allocate pageAllocateFunc,
+	writeCodec *codec.EncodeOptions,
 ) (PayloadPlan, error) {
+	if writeCodec != nil && (writeCodec.Compress != codec.CompressNone || writeCodec.Password != "") {
+		newPlan, err := allocateAndWriteEncodedPayload(image, clusters, pageType, data, allocate, writeCodec)
+		if err != nil {
+			return PayloadPlan{}, err
+		}
+		if err := PatchChildPayloadMeta(
+			image,
+			clusters,
+			entry.ChildOffset,
+			uint64(len(data)),
+			newPlan.ClusterType,
+			newPlan.Pages,
+			newPlan.PageOffsets[0],
+		); err != nil {
+			return PayloadPlan{}, err
+		}
+		return newPlan, nil
+	}
+
 	child, err := ReadChild(image, clusters, entry.ChildOffset)
 	if err != nil {
 		return PayloadPlan{}, err
@@ -170,7 +300,7 @@ func rewriteExistingPayload(
 
 	plan := planPayloadChain(clusters, pageType, len(data))
 	if plan.Pages == int(child.Pages) && plan.ClusterType == child.ClusterType {
-		if err := writePayloadInPlace(image, clusters, entry, data); err != nil {
+		if err := writePayloadInPlace(image, clusters, entry, data, writeCodec); err != nil {
 			return PayloadPlan{}, err
 		}
 		return PayloadPlan{
@@ -185,7 +315,7 @@ func rewriteExistingPayload(
 	pageSize := clusters.PageSizeBytes(pageType, child.ClusterType)
 	headerSize := pageHeaderSize(pageType, clusters, false)
 	if len(data) <= pageSize-headerSize && plan.Pages == 1 && child.Pages == 1 {
-		if err := writePayloadInPlace(image, clusters, entry, data); err != nil {
+		if err := writePayloadInPlace(image, clusters, entry, data, writeCodec); err != nil {
 			return PayloadPlan{}, err
 		}
 		return PayloadPlan{
@@ -197,7 +327,7 @@ func rewriteExistingPayload(
 		}, nil
 	}
 
-	newPlan, err := allocateAndWritePayload(image, clusters, pageType, data, allocate)
+	newPlan, err := allocateAndWritePayload(image, clusters, pageType, data, allocate, writeCodec)
 	if err != nil {
 		return PayloadPlan{}, err
 	}

@@ -27,7 +27,9 @@ jobs:
         working-directory: src
         env:
           GOWORK: off
-        run: go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... -coverprofile=coverage.out -covermode=atomic
+        run: |
+          go test ./internal/ufsrfs/...
+          go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... ./internal/codec/... -coverprofile=coverage.out -covermode=atomic
 
       - name: Check coverage
         working-directory: src

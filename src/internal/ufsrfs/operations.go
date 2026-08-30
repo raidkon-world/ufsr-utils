@@ -1,6 +1,10 @@
 package ufsrfs
 
-import "time"
+import (
+	"time"
+
+	"github.com/raidkon-world/ufsr-utils/internal/codec"
+)
 
 type ResolvedEntry struct {
 	InternalPath     string
@@ -57,41 +61,118 @@ func resolvedFromChild(internalPath string, child ChildRecord, parentPageOffset 
 	}
 }
 
-func ReadPayload(image *Image, clusters ClustersBlock, contentOffset int, logicalSize int) string {
-	return ReadPayloadRange(image, clusters, contentOffset, logicalSize, 0, logicalSize)
+func ReadPayload(image *Image, clusters ClustersBlock, contentOffset int, logicalSize int, readCodec *codec.DecodeOptions) (string, error) {
+	return ReadPayloadRange(image, clusters, contentOffset, logicalSize, 0, logicalSize, readCodec)
 }
 
-func ReadPayloadRange(image *Image, clusters ClustersBlock, contentOffset int, logicalSize int, offset int, length int) string {
+func ReadPayloadRange(image *Image, clusters ClustersBlock, contentOffset int, logicalSize int, offset int, length int, readCodec *codec.DecodeOptions) (string, error) {
 	if logicalSize <= 0 || length <= 0 || offset >= logicalSize {
-		return ""
+		return "", nil
 	}
 	if offset+length > logicalSize {
 		length = logicalSize - offset
 	}
-	skip := offset
+
+	// Legacy file-level UFpk envelope (first page only).
+	if readCodec != nil {
+		first := ReadPage(image, clusters, contentOffset)
+		head := image.Read(first.ContentOffset, min(first.ContentSize, 6))
+		if len(head) >= 4 && string(head[:4]) == payloadMagicLegacy {
+			raw := readRawPayloadConcat(image, clusters, contentOffset, logicalSize)
+			decoded, err := codec.DecodePayload([]byte(raw), *readCodec)
+			if err != nil {
+				return "", err
+			}
+			if offset >= len(decoded) {
+				return "", nil
+			}
+			end := offset + length
+			if end > len(decoded) {
+				end = len(decoded)
+			}
+			return string(decoded[offset:end]), nil
+		}
+	}
+
+	logicalCursor := 0
+	wantStart := offset
+	wantEnd := offset + length
+	var result []byte
+	cursor := contentOffset
+
+	for cursor != 0 && logicalCursor < logicalSize && len(result) < length {
+		page := ReadPage(image, clusters, cursor)
+		raw := image.Read(page.ContentOffset, page.ContentSize)
+
+		var chunk []byte
+		chunkLen := page.ContentSize
+		if readCodec != nil {
+			var encoded bool
+			var err error
+			chunk, chunkLen, encoded, err = codec.DecodePageChunk(raw, *readCodec)
+			if err != nil {
+				return "", err
+			}
+			if !encoded {
+				if logicalSize < logicalCursor+chunkLen {
+					chunkLen = logicalSize - logicalCursor
+				}
+				chunk = []byte(raw[:chunkLen])
+			}
+		} else {
+			remaining := logicalSize - logicalCursor
+			if chunkLen > remaining {
+				chunkLen = remaining
+			}
+			chunk = []byte(raw[:chunkLen])
+		}
+
+		chunkStart := logicalCursor
+		chunkEnd := logicalCursor + chunkLen
+		if wantEnd > chunkStart && wantStart < chunkEnd {
+			localStart := wantStart - chunkStart
+			if localStart < 0 {
+				localStart = 0
+			}
+			localEnd := wantEnd - chunkStart
+			if localEnd > chunkLen {
+				localEnd = chunkLen
+			}
+			if localEnd > localStart {
+				result = append(result, chunk[localStart:localEnd]...)
+			}
+		}
+
+		logicalCursor += chunkLen
+		cursor = page.NextOffset
+	}
+	return string(result), nil
+}
+
+const payloadMagicLegacy = "UFpk"
+
+func readRawPayloadConcat(image *Image, clusters ClustersBlock, contentOffset int, logicalSize int) string {
 	cursor := contentOffset
 	var result []byte
-
-	for length > 0 && cursor != 0 {
+	remaining := logicalSize
+	for remaining > 0 && cursor != 0 {
 		page := ReadPage(image, clusters, cursor)
-		pageBytes := page.ContentSize
-		if skip >= pageBytes {
-			skip -= pageBytes
-			cursor = page.NextOffset
-			continue
+		take := page.ContentSize
+		if take > remaining {
+			take = remaining
 		}
-		start := page.ContentOffset + skip
-		available := pageBytes - skip
-		take := length
-		if take > available {
-			take = available
-		}
-		result = append(result, image.Read(start, take)...)
-		length -= take
-		skip = 0
+		result = append(result, image.Read(page.ContentOffset, take)...)
+		remaining -= take
 		cursor = page.NextOffset
 	}
 	return string(result)
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func ResolvePath(

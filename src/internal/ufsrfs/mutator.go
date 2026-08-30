@@ -3,6 +3,8 @@ package ufsrfs
 import (
 	"fmt"
 	"time"
+
+	"github.com/raidkon-world/ufsr-utils/internal/codec"
 )
 
 // ImageMutator applies in-place UFSR 0.0.1 mutations (create, rewrite, delete).
@@ -10,10 +12,16 @@ type ImageMutator struct {
 	image      *Image
 	superblock Superblock
 	clusters   ClustersBlock
+	writeCodec *codec.EncodeOptions
 }
 
 func NewImageMutator(image *Image, superblock Superblock, clusters ClustersBlock) *ImageMutator {
 	return &ImageMutator{image: image, superblock: superblock, clusters: clusters}
+}
+
+func (this *ImageMutator) WithWriteCodec(c *codec.EncodeOptions) *ImageMutator {
+	this.writeCodec = c
+	return this
 }
 
 func (this *ImageMutator) Superblock() Superblock   { return this.superblock }
@@ -104,7 +112,7 @@ func (this *ImageMutator) CreateEntry(internalPath string, childType int, mode u
 			if childType == childTypeSymlink {
 				pageType = pageTypeSymlink
 			}
-			plan, err := allocateAndWritePayload(this.image, this.clusters, pageType, payload, this.allocatePage)
+			plan, err := allocateAndWritePayload(this.image, this.clusters, pageType, payload, this.allocatePage, this.writeCodec)
 			if err != nil {
 				return err
 			}
@@ -130,7 +138,7 @@ func (this *ImageMutator) RewriteFile(entry ResolvedEntry, payload []byte) error
 		if entry.IsSymlink() {
 			pageType = pageTypeSymlink
 		}
-		_, err := rewriteExistingPayload(this.image, this.clusters, entry, pageType, payload, this.allocatePage)
+		_, err := rewriteExistingPayload(this.image, this.clusters, entry, pageType, payload, this.allocatePage, this.writeCodec)
 		return err
 	})
 }

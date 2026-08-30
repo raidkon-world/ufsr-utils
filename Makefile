@@ -7,12 +7,13 @@ VERSION := $(shell cat VERSION 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/raidkon-world/ufsr-utils/version.Version=$(VERSION)
 
 test: testdata
-	cd $(SRC) && GOWORK=off go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/...
+	cd $(SRC) && GOWORK=off go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... ./internal/codec/... ./internal/ufsrfs/...
 
 cover: testdata
-	cd $(SRC) && GOWORK=off go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... -coverprofile=coverage.out -covermode=atomic
-	@cd $(SRC) && GOWORK=off go tool cover -func=coverage.out | tail -1 | awk '{print $$3}' | tr -d '%' | awk '$$1>=100 {ok=1} END { if (!ok) { print "coverage below 100%"; exit 1 } }'
-	@echo "coverage: 100%"
+	cd $(SRC) && GOWORK=off go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... ./internal/codec/... -coverprofile=coverage.out -covermode=atomic
+	@cd $(SRC) && pct=$$(GOWORK=off go tool cover -func=coverage.out | tail -1 | awk '{print $$3}' | tr -d '%'); \
+	echo "total coverage: $${pct}%"; \
+	awk "BEGIN { exit !($${pct} >= 100) }" || (echo "coverage below 100%"; exit 1)
 
 testdata:
 	@mkdir -p $(SRC)/testdata

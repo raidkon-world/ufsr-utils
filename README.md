@@ -10,7 +10,7 @@
 
 | Command | Role |
 |---------|------|
-| `ufsr` | create (`-c`), extract (`-x`), list (`-t`), info (`-I`) |
+| `ufsr` | create (`-c`), extract (`-x`), list (`-t`), info (`-I`); optional `--compress`, `--encrypt`, `--encrypt-names` |
 | `ufcat` | print file members to stdout |
 | `ufls` | list archive contents (`-l` for long format) |
 
@@ -18,8 +18,8 @@
 
 Package `github.com/raidkon-world/ufsr-utils/ufsr`:
 
-- `Create(archive, paths...)` — pack host files into `.ufsr`
-- `Extract(archive, dest, members...)` — unpack
+- `Create(archive, paths...)` / `CreateWith(opts, archive, paths...)` — pack host files into `.ufsr`
+- `Extract(archive, dest, members...)` / `ExtractWith(opts, archive, dest, members...)` — unpack
 - `List`, `Walk`, `Cat`, `Info`, `OpenReader`
 
 ## Dependencies
@@ -47,6 +47,12 @@ Read/list/extract тесты используют `src/testdata/hello.ufsr`, к�
 ```bash
 # pack directory
 ufsr -c -f app.ufsr ./my-app
+
+# pack directory (compressed + encrypted)
+ufsr -c -f app.ufsr --compress=optimal --encrypt=mypass ./my-app
+
+# extract encrypted archive
+ufsr -x -f app.ufsr --encrypt=mypass -C ./out
 
 # list
 ufls -l app.ufsr
