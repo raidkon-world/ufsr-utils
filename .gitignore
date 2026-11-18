@@ -2,3 +2,6 @@
 /dist/
 /src/testdata/hello.ufsr
 .deps/
+
+# Coverage profile (генерируется make cover / CI).
+/src/coverage.out

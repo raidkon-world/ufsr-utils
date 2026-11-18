@@ -370,6 +370,101 @@ func TestCreateEncryptNamesNestedOnly(t *testing.T) {
 	}
 }
 
+func TestCreateWithCompressEmptyFile(t *testing.T) {
+	// Regression: compressing a tree that contains a zero-length file used to
+	// panic with "index out of range [0] with length 0" in the encoded payload
+	// writer, leaving a partially written image behind.
+	for _, mode := range []codec.CompressMode{codec.CompressFast, codec.CompressOptimal, codec.CompressHigh} {
+		src := t.TempDir()
+		if err := os.WriteFile(filepath.Join(src, "aaa.txt"), []byte("FIRST\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "mmm.txt"), []byte("MIDDLE\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "nnn-empty.txt"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "zzz.txt"), []byte("LAST\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		archive := filepath.Join(t.TempDir(), "empty.ufsr")
+		if err := CreateWith(CreateOptions{Compress: mode}, archive, src); err != nil {
+			t.Fatalf("compress=%v create: %v", mode, err)
+		}
+
+		// Files after the empty one must not come back as zero bytes.
+		if data, err := Cat(archive, "zzz.txt"); err != nil || string(data) != "LAST\n" {
+			t.Fatalf("compress=%v zzz.txt: %q %v", mode, data, err)
+		}
+		if data, err := Cat(archive, "nnn-empty.txt"); err != nil || len(data) != 0 {
+			t.Fatalf("compress=%v empty: %q %v", mode, data, err)
+		}
+
+		dest := t.TempDir()
+		if err := ExtractWith(OpenOptions{}, archive, dest); err != nil {
+			t.Fatalf("compress=%v extract: %v", mode, err)
+		}
+		for name, want := range map[string]string{
+			"aaa.txt": "FIRST\n", "mmm.txt": "MIDDLE\n", "nnn-empty.txt": "", "zzz.txt": "LAST\n",
+		} {
+			got, err := os.ReadFile(filepath.Join(dest, name))
+			if err != nil {
+				t.Fatalf("compress=%v read %s: %v", mode, name, err)
+			}
+			if string(got) != want {
+				t.Fatalf("compress=%v %s: %q want %q", mode, name, got, want)
+			}
+		}
+	}
+}
+
+func TestCreateWithCompressEmptyFileOnly(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "only-empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "only.ufsr")
+	if err := CreateWith(CreateOptions{Compress: codec.CompressFast}, archive, src); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	dest := t.TempDir()
+	if err := ExtractWith(OpenOptions{}, archive, dest); err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "only-empty.txt"))
+	if err != nil || len(got) != 0 {
+		t.Fatalf("only-empty: %q %v", got, err)
+	}
+}
+
+func TestCreateWithCompressEmptyFileEncrypted(t *testing.T) {
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "data.txt"), []byte("payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "empty.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "enc-empty.ufsr")
+	opts := CreateOptions{Compress: codec.CompressOptimal, Password: "pw"}
+	if err := CreateWith(opts, archive, src); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	openOpts := OpenOptions{Password: "pw"}
+	if data, err := CatWith(openOpts, archive, "data.txt"); err != nil || string(data) != "payload\n" {
+		t.Fatalf("data.txt: %q %v", data, err)
+	}
+	dest := t.TempDir()
+	if err := ExtractWith(openOpts, archive, dest); err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "empty.txt")); err != nil || len(got) != 0 {
+		t.Fatalf("empty.txt: %q %v", got, err)
+	}
+}
+
 func TestCreateWithCompressEncrypt(t *testing.T) {
 	src := t.TempDir()
 	if err := os.WriteFile(filepath.Join(src, "hello.txt"), []byte("secret data\n"), 0o644); err != nil {

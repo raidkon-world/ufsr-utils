@@ -90,6 +90,45 @@ func TestEncodedPayloadRoundTripAndRangeRead(t *testing.T) {
 	}
 }
 
+func TestEncodedPayloadEmptyContent(t *testing.T) {
+	fs := initWritableFS(t)
+	enc := codec.EncodeOptions{Compress: codec.CompressOptimal}
+	fs.SetWriteCodec(&enc)
+
+	if n := fs.PutContent(ufsrfs.PackMount+"/empty.bin", "", nil); n == nil {
+		t.Fatal("put empty payload panicked or failed")
+	}
+
+	dec := codec.DecodeOptions{}
+	fs.SetReadCodec(&dec)
+	info := fs.GetInfo(ufsrfs.PackMount + "/empty.bin")
+	if info == nil {
+		t.Fatal("empty entry missing")
+	}
+	if size := info.GetSize(); size == nil || *size != 0 {
+		t.Fatalf("empty size: %v", size)
+	}
+	if got := fs.GetContent(ufsrfs.PackMount+"/empty.bin", nil); got == nil || *got != "" {
+		t.Fatalf("empty content: %v", got)
+	}
+}
+
+func TestEncodedPayloadEmptyContentEncrypted(t *testing.T) {
+	fs := initWritableFS(t)
+	enc := codec.EncodeOptions{Compress: codec.CompressFast, Password: "pw"}
+	fs.SetWriteCodec(&enc)
+
+	if n := fs.PutContent(ufsrfs.PackMount+"/empty.bin", "", nil); n == nil {
+		t.Fatal("put empty encrypted payload failed")
+	}
+
+	dec := codec.DecodeOptions{Password: "pw"}
+	fs.SetReadCodec(&dec)
+	if got := fs.GetContent(ufsrfs.PackMount+"/empty.bin", nil); got == nil || *got != "" {
+		t.Fatalf("empty encrypted content: %v", got)
+	}
+}
+
 func TestReadPayloadRangeEncoded(t *testing.T) {
 	fs := initWritableFS(t)
 	enc := codec.EncodeOptions{Compress: codec.CompressOptimal, Password: "key"}

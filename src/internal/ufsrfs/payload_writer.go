@@ -189,6 +189,19 @@ func allocateAndWriteEncodedPayload(
 			return PayloadPlan{}, fmt.Errorf("page chunk exceeds cluster capacity")
 		}
 	}
+	if len(envelopes) == 0 {
+		// Zero-length payload still occupies one page: the raw path plans a
+		// single page for empty data, and the child record must never carry
+		// pages == 0 with an unusable content offset.
+		env, err := codec.EncodePageChunk(nil, *writeCodec)
+		if err != nil {
+			return PayloadPlan{}, err
+		}
+		if len(env) > contentCapFirst {
+			return PayloadPlan{}, fmt.Errorf("page chunk exceeds cluster capacity")
+		}
+		envelopes = append(envelopes, env)
+	}
 
 	offsets := make([]int, 0, len(envelopes))
 	for i := 0; i < len(envelopes); i++ {
