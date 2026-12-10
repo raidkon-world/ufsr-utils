@@ -56,6 +56,11 @@ type Image struct {
 	path     string
 	data     []byte
 	writable bool
+
+	// deferSync откладывает запись на диск до Flush. Нужно при массовой
+	// упаковке: Sync после каждой мутации переписывает весь образ, и на 100 MB
+	// это давало минуты вместо секунд.
+	deferSync bool
 }
 
 func OpenImage(path string, writable bool) (*Image, error) {
@@ -68,6 +73,19 @@ func OpenImage(path string, writable bool) (*Image, error) {
 	}
 	cp := append([]byte(nil), raw...)
 	return &Image{path: path, data: cp, writable: writable}, nil
+}
+
+// SetDeferSync включает режим, в котором Sync не пишет на диск.
+//
+// Вызывающий обязан закончить Flush: иначе образ останется только в памяти.
+func (this *Image) SetDeferSync(on bool) { this.deferSync = on }
+
+// Flush записывает образ на диск независимо от deferSync.
+func (this *Image) Flush() error {
+	if !this.writable {
+		return nil
+	}
+	return os.WriteFile(this.path, this.data, 0o644)
 }
 
 func (this *Image) Path() string     { return this.path }
@@ -85,21 +103,33 @@ func (this *Image) Read(offset int, length int) []byte {
 	return append([]byte(nil), this.data[offset:end]...)
 }
 
+// growTo увеличивает буфер до size.
+//
+// Точное выделение при каждой записи копировало и обнуляло весь образ: на
+// дереве в 73 MB упаковка занимала минуты (профиль: 43% memclr, 39% memmove).
+// append растит capacity геометрически, поэтому суммарная работа линейна.
+func (this *Image) growTo(size int) {
+	if size <= len(this.data) {
+		return
+	}
+	this.data = append(this.data, make([]byte, size-len(this.data))...)
+}
+
 func (this *Image) Write(offset int, bytes []byte) error {
 	if !this.writable {
 		return fmt.Errorf("image is read-only")
 	}
-	need := offset + len(bytes)
-	if need > len(this.data) {
-		grown := make([]byte, need)
-		copy(grown, this.data)
-		this.data = grown
-	}
+	this.growTo(offset + len(bytes))
 	copy(this.data[offset:], bytes)
 	return nil
 }
 
 func (this *Image) RefreshSize() int {
+	// В режиме отложенной записи на диске лежит устаревший образ: перечитывать
+	// его нельзя — это затёрло бы изменения, ещё не сброшенные в файл.
+	if this.deferSync {
+		return len(this.data)
+	}
 	if st, err := os.Stat(this.path); err == nil {
 		if int(st.Size()) != len(this.data) {
 			raw, err := os.ReadFile(this.path)
@@ -116,9 +146,7 @@ func (this *Image) Truncate(size int) error {
 		return fmt.Errorf("image is read-only")
 	}
 	if size > len(this.data) {
-		grown := make([]byte, size)
-		copy(grown, this.data)
-		this.data = grown
+		this.growTo(size)
 	} else {
 		this.data = this.data[:size]
 	}
@@ -126,7 +154,7 @@ func (this *Image) Truncate(size int) error {
 }
 
 func (this *Image) Sync() error {
-	if !this.writable {
+	if !this.writable || this.deferSync {
 		return nil
 	}
 	return os.WriteFile(this.path, this.data, 0o644)

@@ -1,4 +1,5 @@
-/bin/
+bin/*
+!bin/.gitkeep
 /dist/
 /src/testdata/hello.ufsr
 .deps/

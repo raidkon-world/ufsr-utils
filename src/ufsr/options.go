@@ -7,10 +7,18 @@ import (
 )
 
 // CreateOptions configures archive creation.
+// CreateOptions configures packing.
 type CreateOptions struct {
 	Compress     codec.CompressMode
 	Password     string
 	EncryptNames bool
+
+	// Exclude — имена файлов, которые не попадают в архив.
+	//
+	// Сравнивается базовое имя, без пути: нужно для служебных файлов
+	// вызывающей стороны (у zetep-build это манифест .build.files.rcop,
+	// который описывает дерево, но сам его частью не является).
+	Exclude []string
 }
 
 // OpenOptions configures reading encrypted archives.

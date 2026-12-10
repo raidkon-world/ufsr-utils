@@ -432,13 +432,65 @@ func reserveChild(image *Image, clusters ClustersBlock, sb *Superblock, parentPa
 	if tail < endOffset {
 		endOffset = tail
 	}
+
+	// Запись ребёнка должна лежать внутри одной страницы: EachChild читает её
+	// целиком и на неполной записи прерывает обход. Если в остаток не влезает —
+	// переносим в начало области детей следующей страницы. Именно в начало
+	// области, а не на границу: у continuation-страницы первые 17 байт занимает
+	// заголовок, и запись поверх него сломала бы цепочку.
 	childOffset := endOffset
-	newEnd := endOffset + childSize
-	if err := ensureChildrenCapacity(image, clusters, sb, parentPage, newEnd); err != nil {
-		return 0, err
+	for guard := 0; guard < 64; guard++ {
+		regionStart, regionEnd, hasNext := pageRegionFor(image, clusters, parentPage, childOffset)
+		if childOffset < regionStart {
+			childOffset = regionStart
+		}
+		if childOffset+childSize <= regionEnd {
+			break
+		}
+		if hasNext {
+			childOffset = regionEnd
+			continue
+		}
+		// Страницы кончились: добавляем и пробуем снова, теперь с её заголовком.
+		if err := ensureChildrenCapacity(image, clusters, sb, parentPage, childOffset+childSize); err != nil {
+			return 0, err
+		}
 	}
-	if err := image.Write(field, packU64le(uint64(newEnd))); err != nil {
+	if childOffset+childSize > int(sb.Size) {
+		if err := growImageForDirPage(image, sb, childOffset+childSize); err != nil {
+			return 0, err
+		}
+	}
+	if err := image.Write(field, packU64le(uint64(childOffset+childSize))); err != nil {
 		return 0, err
 	}
 	return childOffset, nil
 }
+
+// pageRegionFor находит область детей страницы, в которую попадает offset.
+//
+// offset на границе страниц относится к следующей: возвращается она, чтобы
+// вызывающая сторона увидела реальное начало области после заголовка.
+// hasNext=false означает, что страница последняя в цепочке.
+func pageRegionFor(image *Image, clusters ClustersBlock, parentPage int, offset int) (int, int, bool) {
+	first := true
+	cursor := parentPage
+	for {
+		page := ReadPage(image, clusters, cursor)
+		regionStart := page.ContentOffset
+		if first {
+			regionStart = ReadDirectoryHeader(image, clusters, cursor).ChildrenStart
+			first = false
+		}
+		regionEnd := page.ContentOffset + page.ContentSize
+		if offset < regionEnd {
+			return regionStart, regionEnd, page.NextOffset != 0
+		}
+		if page.NextOffset == 0 {
+			// offset за последней страницей: места нет вовсе.
+			return regionStart, regionEnd, false
+		}
+		cursor = page.NextOffset
+	}
+}
+

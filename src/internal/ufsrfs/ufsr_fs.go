@@ -49,6 +49,25 @@ func FromFile(path string, mount string, allowWrite bool) (*UfsrFs, error) {
 func (this *UfsrFs) SetWriteCodec(opts *codec.EncodeOptions) { this.writeCodec = opts }
 func (this *UfsrFs) SetReadCodec(opts *codec.DecodeOptions)   { this.readCodec = opts }
 
+// DeferSync отключает запись на диск после каждой мутации.
+//
+// Нужно при массовой упаковке: Sync переписывает весь образ, и на 100 MB это
+// минуты вместо секунд. Вызывающий обязан закончить Flush.
+func (this *UfsrFs) DeferSync() {
+	if this.image != nil {
+		this.image.SetDeferSync(true)
+	}
+}
+
+// Flush записывает накопленные изменения образа на диск.
+func (this *UfsrFs) Flush() error {
+	if this.image == nil {
+		return nil
+	}
+	return this.image.Flush()
+}
+
+
 func (this *UfsrFs) bootstrap() error {
 	if this.image.Size() < superblockSize {
 		if !this.allowWrite {

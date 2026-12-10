@@ -1,6 +1,7 @@
 package ufsrfs
 
 import (
+	"fmt"
 	"os"
 	"time"
 
@@ -67,7 +68,12 @@ func writePackedImage(image *Image, clusters ClustersBlock, seed uint64, nodes m
 	for _, path := range paths {
 		node := nodes[path]
 		if node.dir {
-			off, next, err := writeDirectoryPlaceholder(image, clusters, path, cursor)
+			// Заранее знаем, сколько байт займут дети: continuation-страницы
+			// должны быть выделены здесь, при раскладке. Иначе первая же
+			// страница, добавленная позже через ensureChildrenCapacity, легла
+			// бы поверх следующего каталога или файла, уже записанного следом.
+			off, next, err := writeDirectoryPlaceholder(image, clusters, path, cursor,
+				dirChildrenBytes(clusters, path, nodes))
 			if err != nil {
 				return err
 			}
@@ -182,7 +188,32 @@ func sortStrings(items []string) {
 	}
 }
 
-func writeDirectoryPlaceholder(image *Image, clusters ClustersBlock, dirPath string, cursor int) (int, int, error) {
+// dirChildrenBytes — сколько байт займут прямые дети каталога.
+//
+// Нужно до раскладки: страницы каталога выделяются один раз, вместе с местом
+// под данные. Раньше continuation-страница добавлялась лениво, уже после того
+// как следующие каталоги и файлы получили свои смещения, и затирала их.
+func dirChildrenBytes(clusters ClustersBlock, dirPath string, nodes map[string]*packNode) int {
+	total := 0
+	for path, node := range nodes {
+		if path == "" || dirnameInternal(path) != dirPath {
+			continue
+		}
+		childType := childTypeFile
+		if node.dir {
+			childType = childTypeDir
+		}
+		total += childSizeBytes(clusters, childType, basenameInternal(path))
+	}
+	return total
+}
+
+// writeDirectoryPlaceholder пишет страницу каталога вместе с continuation-цепочкой.
+//
+// childrenBytes — сколько займут дети. Если они не помещаются в первую страницу,
+// continuation-страницы выделяются сразу: их смещения должны быть известны до
+// того, как следующий каталог или файл займёт место за ними.
+func writeDirectoryPlaceholder(image *Image, clusters ClustersBlock, dirPath string, cursor int, childrenBytes int) (int, int, error) {
 	parentBytes := []byte(dirPath)
 	headerSize := pageHeaderSize(pageTypeDir, clusters, false)
 	childrenStart := cursor + headerSize + 16 + len(parentBytes)
@@ -192,10 +223,51 @@ func writeDirectoryPlaceholder(image *Image, clusters ClustersBlock, dirPath str
 	if err != nil {
 		return 0, 0, err
 	}
+
+	pageSize := len(page)
+	// Сколько детей помещается в первую страницу, и сколько нужно продолжений.
+	firstCapacity := pageSize - (childrenStart - cursor)
+	extra := childrenBytes - firstCapacity
+	continuations := 0
+	if extra > 0 {
+		contCapacity := pageSize - pageHeaderSize(pageTypeDir, clusters, true)
+		if contCapacity <= 0 {
+			return 0, 0, fmt.Errorf("invalid dir page size %d", pageSize)
+		}
+		continuations = (extra + contCapacity - 1) / contCapacity
+	}
+	// Смещение следующего каталога/файла — сразу за всей цепочкой.
+	next := cursor + (continuations+1)*pageSize
 	if err := image.Write(cursor, page); err != nil {
 		return 0, 0, err
 	}
-	return cursor, cursor + len(page), nil
+
+	// Цепочка: каждая страница ссылается на следующую, последняя — на nil.
+	offsets := make([]int, continuations+1)
+	for i := 0; i <= continuations; i++ {
+		offsets[i] = cursor + i*pageSize
+	}
+	for i := 1; i <= continuations; i++ {
+		nextOffset := 0
+		if i < continuations {
+			nextOffset = offsets[i+1]
+		}
+		cont, err := encodeContinuationPage(cursor, clusters, pageTypeDir, 0, nextOffset, nil)
+		if err != nil {
+			return 0, 0, err
+		}
+		if err := image.Write(offsets[i], cont); err != nil {
+			return 0, 0, err
+		}
+	}
+	if continuations > 0 {
+		// Первая страница ссылается на первую continuation.
+		nextFieldOffset := cursor + 1 + clusters.DirTypeBytes()
+		if err := image.Write(nextFieldOffset, packU64le(uint64(offsets[1]))); err != nil {
+			return 0, 0, err
+		}
+	}
+	return cursor, next, nil
 }
 
 func writeFilePage(image *Image, clusters ClustersBlock, cursor int, payload string) (int, int, error) {

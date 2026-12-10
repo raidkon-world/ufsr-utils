@@ -36,6 +36,15 @@ type optionalBool struct {
 	value bool
 }
 
+// multiValue накапливает значения повторяющегося флага.
+type multiValue []string
+
+func (m *multiValue) String() string { return strings.Join(*m, ",") }
+func (m *multiValue) Set(s string) error {
+	*m = append(*m, s)
+	return nil
+}
+
 func (o *optionalBool) String() string {
 	if o.value {
 		return "true"
@@ -83,6 +92,8 @@ func run(args []string) int {
 	})
 	fs.Var(&encrypt, "encrypt", "encrypt payloads; optional password (prompt if omitted)")
 	fs.Var(&encryptNames, "encrypt-names", "encrypt entry names when --encrypt is set (default true)")
+	var exclude multiValue
+	fs.Var(&exclude, "exclude", "skip files with this basename (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -105,7 +116,7 @@ func run(args []string) int {
 
 	switch {
 	case create:
-		createOpts, err := createOptionsFromFlags(compressSet, compressMode, encrypt, encryptNames)
+		createOpts, err := createOptionsFromFlags(compressSet, compressMode, encrypt, encryptNames, exclude...)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ufsr: %v\n", err)
 			return 2
@@ -158,8 +169,8 @@ func run(args []string) int {
 	return 0
 }
 
-func createOptionsFromFlags(compressSet bool, compressMode string, encrypt optionalString, encryptNames optionalBool) (ufsrlib.CreateOptions, error) {
-	opts := ufsrlib.CreateOptions{EncryptNames: true}
+func createOptionsFromFlags(compressSet bool, compressMode string, encrypt optionalString, encryptNames optionalBool, exclude ...string) (ufsrlib.CreateOptions, error) {
+	opts := ufsrlib.CreateOptions{EncryptNames: true, Exclude: exclude}
 	if compressSet {
 		mode, err := ufsrlib.ParseCompressMode(compressMode)
 		if err != nil {
@@ -223,6 +234,7 @@ Create options:
   --compress[=fast|optimal|high]  compress file payloads (default: optimal)
   --encrypt[=PASS]                encrypt payloads (prompt if PASS omitted)
   --encrypt-names[=true|false]    encrypt entry names when --encrypt is set (default: true)
+  --exclude=NAME                  skip files with this basename (repeatable)
 
 Extract/list options:
   --encrypt[=PASS]                decrypt encrypted archives (prompt if PASS omitted)

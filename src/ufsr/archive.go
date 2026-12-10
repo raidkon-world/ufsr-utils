@@ -83,7 +83,7 @@ func createViaGo(opts CreateOptions, archivePath string, sources ...string) erro
 	reg := &dirRegistry{entries: []registryItem{{path: "", dir: true, mode: 0o755}}}
 	var pending []hostPending
 	for _, source := range sources {
-		if err := collectHostSource(reg, &pending, source, ""); err != nil {
+		if err := collectHostSource(reg, &pending, source, "", opts.Exclude...); err != nil {
 			return err
 		}
 	}
@@ -101,6 +101,10 @@ func createViaGo(opts CreateOptions, archivePath string, sources ...string) erro
 		fsBackend.SetWriteCodec(&enc)
 	}
 
+	// Мутации ниже пишут файл каждый раз: Sync переписывает весь образ, и на
+	// сотнях файлов это давало минуты. Копим в памяти, сбрасываем один раз.
+	fsBackend.DeferSync()
+
 	mount := defaultMount
 	for _, item := range pending {
 		switch item.kind {
@@ -114,7 +118,7 @@ func createViaGo(opts CreateOptions, archivePath string, sources ...string) erro
 			}
 		}
 	}
-	return nil
+	return fsBackend.Flush()
 }
 
 func applyCreateTransforms(reg *dirRegistry, pending *[]hostPending, opts CreateOptions) error {
@@ -155,7 +159,20 @@ type hostPending struct {
 	data     string
 }
 
-func collectHostSource(reg *dirRegistry, pending *[]hostPending, source, prefix string) error {
+// isExcludedName проверяет, входит ли базовое имя в список исключений.
+//
+// Сравнение по имени, а не по пути: исключение задаёт вызывающая сторона для
+// служебных файлов, которые могут лежать в любом каталоге дерева.
+func isExcludedName(name string, exclude []string) bool {
+	for _, ex := range exclude {
+		if ex == name {
+			return true
+		}
+	}
+	return false
+}
+
+func collectHostSource(reg *dirRegistry, pending *[]hostPending, source, prefix string, exclude ...string) error {
 	abs, err := archiveAbs(source)
 	if err != nil {
 		return err
@@ -171,6 +188,9 @@ func collectHostSource(reg *dirRegistry, pending *[]hostPending, source, prefix 
 				return walkErr
 			}
 			if path == abs {
+				return nil
+			}
+			if isExcludedName(filepath.Base(path), exclude) {
 				return nil
 			}
 			rel, err := archiveRel(abs, path)
@@ -337,6 +357,14 @@ func ExtractWith(opts OpenOptions, archivePath, destDir string, members ...strin
 		return err
 	}
 
+	// Архив открывается один раз на всю распаковку. Раньше чтение шло через
+	// CatWith, а он открывал образ заново для каждого файла: на дереве в 3692
+	// файла это давало 407 секунд вместо секунд.
+	fsBackend, err := openArchiveWith(opts, archivePath)
+	if err != nil {
+		return err
+	}
+
 	filter := map[string]struct{}{}
 	if len(members) > 0 {
 		for _, m := range members {
@@ -365,14 +393,18 @@ func ExtractWith(opts OpenOptions, archivePath, destDir string, members ...strin
 				return err
 			}
 		case TypeFile:
-			data, err := CatWith(opts, archivePath, ent.Name)
+			stored, err := lookupStoredMember(fsBackend, opts, ent.Name)
 			if err != nil {
 				return err
+			}
+			content := catGetContent(fsBackend, stored)
+			if content == nil {
+				return fmt.Errorf("%s: cannot read", ent.Name)
 			}
 			if err := archiveMkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
-			if err := archiveWriteFile(target, data, os.FileMode(ent.Mode)); err != nil {
+			if err := archiveWriteFile(target, []byte(*content), os.FileMode(ent.Mode)); err != nil {
 				return err
 			}
 		}
