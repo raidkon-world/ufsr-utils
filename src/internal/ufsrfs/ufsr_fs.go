@@ -46,6 +46,17 @@ func FromFile(path string, mount string, allowWrite bool) (*UfsrFs, error) {
 	return u, nil
 }
 
+// Close освобождает файл образа в ленивом read-only режиме.
+//
+// Вызывать обязательно: при read-only образ держит дескриптор, и без Close
+// он утечёт. В writable режиме образ целиком в памяти, закрывать нечего.
+func (this *UfsrFs) Close() error {
+	if this.image == nil {
+		return nil
+	}
+	return this.image.Close()
+}
+
 func (this *UfsrFs) SetWriteCodec(opts *codec.EncodeOptions) { this.writeCodec = opts }
 func (this *UfsrFs) SetReadCodec(opts *codec.DecodeOptions)   { this.readCodec = opts }
 

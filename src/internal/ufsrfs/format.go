@@ -57,6 +57,16 @@ type Image struct {
 	data     []byte
 	writable bool
 
+	// file и size — ленивый read-only режим: образ не читается в память,
+	// данные берутся через pread. На архиве 1.4 GB os.ReadFile с копией
+	// занимал 10-14 секунд, а Cat одного файла читал весь образ.
+	//
+	// Держим *os.File, а не только fd: голый номер дескриптора не удерживает
+	// файл от закрытия сборщиком (finalizer os.File), и pread падал с
+	// "bad file descriptor". file == nil означает «данные в памяти».
+	file *os.File
+	size int64
+
 	// deferSync откладывает запись на диск до Flush. Нужно при массовой
 	// упаковке: Sync после каждой мутации переписывает весь образ, и на 100 MB
 	// это давало минуты вместо секунд.
@@ -64,15 +74,39 @@ type Image struct {
 }
 
 func OpenImage(path string, writable bool) (*Image, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if writable && os.IsNotExist(err) {
-			return &Image{path: path, data: nil, writable: true}, nil
+	if writable {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return &Image{path: path, data: nil, writable: true}, nil
+			}
+			return nil, err
 		}
+		cp := append([]byte(nil), raw...)
+		return &Image{path: path, data: cp, writable: true, size: int64(len(cp))}, nil
+	}
+
+	// Read-only: дескриптор и размер, без чтения данных.
+	f, err := os.Open(path)
+	if err != nil {
 		return nil, err
 	}
-	cp := append([]byte(nil), raw...)
-	return &Image{path: path, data: cp, writable: writable}, nil
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return &Image{path: path, writable: false, size: st.Size(), file: f}, nil
+}
+
+// Close освобождает файл ленивого режима.
+func (this *Image) Close() error {
+	if this.file != nil {
+		err := this.file.Close()
+		this.file = nil
+		return err
+	}
+	return nil
 }
 
 // SetDeferSync включает режим, в котором Sync не пишет на диск.
@@ -89,11 +123,34 @@ func (this *Image) Flush() error {
 }
 
 func (this *Image) Path() string     { return this.path }
-func (this *Image) Size() int        { return len(this.data) }
+func (this *Image) Size() int {
+	if !this.writable && this.file != nil {
+		return int(this.size)
+	}
+	return len(this.data)
+}
 func (this *Image) Writable() bool   { return this.writable }
 
 func (this *Image) Read(offset int, length int) []byte {
-	if length <= 0 || offset < 0 || offset >= len(this.data) {
+	if length <= 0 || offset < 0 {
+		return nil
+	}
+	if !this.writable && this.file != nil {
+		if int64(offset) >= this.size {
+			return nil
+		}
+		end := int64(offset) + int64(length)
+		if end > this.size {
+			end = this.size
+		}
+		buf := make([]byte, int(end)-offset)
+		got, err := this.file.ReadAt(buf, int64(offset))
+		if err != nil || got <= 0 {
+			return nil
+		}
+		return buf[:got]
+	}
+	if offset >= len(this.data) {
 		return nil
 	}
 	end := offset + length

@@ -329,6 +329,9 @@ func CatWith(opts OpenOptions, archivePath, member string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Read-only образ держит дескриптор: без Close он утечёт.
+	defer func() { _ = fsBackend.Close() }()
+
 	storedMember, err := lookupStoredMember(fsBackend, opts, member)
 	if err != nil {
 		return nil, err
