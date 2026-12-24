@@ -3,6 +3,7 @@ package ufsrfs
 import (
 	"fmt"
 	"os"
+	"sort"
 	"time"
 
 	ufs "github.com/raidkon-world/ufsr-utils/internal/unifiedfs"
@@ -73,7 +74,7 @@ func writePackedImage(image *Image, clusters ClustersBlock, seed uint64, nodes m
 			// страница, добавленная позже через ensureChildrenCapacity, легла
 			// бы поверх следующего каталога или файла, уже записанного следом.
 			off, next, err := writeDirectoryPlaceholder(image, clusters, path, cursor,
-				dirChildrenBytes(clusters, path, nodes))
+				dirChildSizes(clusters, path, nodes))
 			if err != nil {
 				return err
 			}
@@ -142,7 +143,10 @@ func writePackedImage(image *Image, clusters ClustersBlock, seed uint64, nodes m
 			indexPaths = append(indexPaths, p)
 		}
 	}
-	indexOff, recordOffsets, cursor := writeIndex(image, clusters, seed, indexPaths, cursor)
+	indexOff, recordOffsets, cursor, err := writeIndex(image, clusters, seed, indexPaths, cursor)
+	if err != nil {
+		return err
+	}
 	for path, recOff := range recordOffsets {
 		writeIndexRecord(image, recOff, path, pageOffsets, innerOffsets, seed)
 	}
@@ -188,32 +192,75 @@ func sortStrings(items []string) {
 	}
 }
 
-// dirChildrenBytes — сколько байт займут прямые дети каталога.
-//
-// Нужно до раскладки: страницы каталога выделяются один раз, вместе с местом
-// под данные. Раньше continuation-страница добавлялась лениво, уже после того
-// как следующие каталоги и файлы получили свои смещения, и затирала их.
-func dirChildrenBytes(clusters ClustersBlock, dirPath string, nodes map[string]*packNode) int {
-	total := 0
-	for path, node := range nodes {
+// dirChildSizes — размеры записей прямых детей в том же порядке, в каком
+// их потом пишет reserveChild.
+func dirChildSizes(clusters ClustersBlock, dirPath string, nodes map[string]*packNode) []int {
+	names := make([]string, 0)
+	for path := range nodes {
 		if path == "" || dirnameInternal(path) != dirPath {
 			continue
 		}
+		names = append(names, path)
+	}
+	sort.Strings(names)
+	sizes := make([]int, 0, len(names))
+	for _, path := range names {
+		node := nodes[path]
 		childType := childTypeFile
 		if node.dir {
 			childType = childTypeDir
 		}
-		total += childSizeBytes(clusters, childType, basenameInternal(path))
+		sizes = append(sizes, childSizeBytes(clusters, childType, basenameInternal(path)))
 	}
-	return total
+	return sizes
+}
+
+// dirPagesNeeded считает страницы каталога так же, как reserveChild:
+// запись ребёнка не пересекает границу страницы, поэтому в конце страницы
+// остаётся хвост, и сумма размеров детей занижает число continuation.
+func dirPagesNeeded(clusters ClustersBlock, dirPath string, childSizes []int) (int, error) {
+	pageSize := clusters.PageSizeBytes(pageTypeDir, 0)
+	firstHeader := pageHeaderSize(pageTypeDir, clusters, false)
+	contHeader := pageHeaderSize(pageTypeDir, clusters, true)
+	if pageSize <= contHeader {
+		return 0, fmt.Errorf("invalid dir page size %d", pageSize)
+	}
+	pages := 1
+	offset := firstHeader + 16 + len(dirPath)
+	regionStart := offset
+	regionEnd := pageSize
+	contCap := pageSize - contHeader
+	for _, size := range childSizes {
+		if size > contCap && size > pageSize-regionStart {
+			return 0, fmt.Errorf("directory child of %d bytes exceeds page capacity", size)
+		}
+		for {
+			if offset < regionStart {
+				offset = regionStart
+			}
+			if offset+size <= regionEnd {
+				offset += size
+				break
+			}
+			if size > contCap {
+				return 0, fmt.Errorf("directory child of %d bytes exceeds page capacity", size)
+			}
+			pages++
+			pageBase := (pages - 1) * pageSize
+			regionStart = pageBase + contHeader
+			regionEnd = pageBase + pageSize
+			offset = pageBase
+		}
+	}
+	return pages, nil
 }
 
 // writeDirectoryPlaceholder пишет страницу каталога вместе с continuation-цепочкой.
 //
-// childrenBytes — сколько займут дети. Если они не помещаются в первую страницу,
-// continuation-страницы выделяются сразу: их смещения должны быть известны до
-// того, как следующий каталог или файл займёт место за ними.
-func writeDirectoryPlaceholder(image *Image, clusters ClustersBlock, dirPath string, cursor int, childrenBytes int) (int, int, error) {
+// Страницы выделяются сразу, с учётом записей, которые не влезают в хвост
+// страницы. Иначе reserveChild добавит continuation поверх следующего
+// каталога или файла, уже записанного следом.
+func writeDirectoryPlaceholder(image *Image, clusters ClustersBlock, dirPath string, cursor int, childSizes []int) (int, int, error) {
 	parentBytes := []byte(dirPath)
 	headerSize := pageHeaderSize(pageTypeDir, clusters, false)
 	childrenStart := cursor + headerSize + 16 + len(parentBytes)
@@ -225,17 +272,11 @@ func writeDirectoryPlaceholder(image *Image, clusters ClustersBlock, dirPath str
 	}
 
 	pageSize := len(page)
-	// Сколько детей помещается в первую страницу, и сколько нужно продолжений.
-	firstCapacity := pageSize - (childrenStart - cursor)
-	extra := childrenBytes - firstCapacity
-	continuations := 0
-	if extra > 0 {
-		contCapacity := pageSize - pageHeaderSize(pageTypeDir, clusters, true)
-		if contCapacity <= 0 {
-			return 0, 0, fmt.Errorf("invalid dir page size %d", pageSize)
-		}
-		continuations = (extra + contCapacity - 1) / contCapacity
+	pages, err := dirPagesNeeded(clusters, dirPath, childSizes)
+	if err != nil {
+		return 0, 0, err
 	}
+	continuations := pages - 1
 	// Смещение следующего каталога/файла — сразу за всей цепочкой.
 	next := cursor + (continuations+1)*pageSize
 	if err := image.Write(cursor, page); err != nil {
@@ -281,20 +322,109 @@ func writeFilePage(image *Image, clusters ClustersBlock, cursor int, payload str
 	return cursor, cursor + len(page), nil
 }
 
-func writeIndex(image *Image, clusters ClustersBlock, seed uint64, paths []string, cursor int) (int, map[string]int, int) {
-	pageSize := clusters.PageSizeBytes(pageTypeFile, 0)
-	page := make([]byte, pageSize)
-	page[0] = 0
-	copy(page[4:12], packU64le(seed))
-	copy(page[12:20], packU64le(uint64(len(paths))))
-	recordOffsets := map[string]int{}
-	next := cursor + pageSize
-	for _, p := range paths {
-		recordOffsets[p] = next
-		next += 40 + len(p)
+func writeIndex(image *Image, clusters ClustersBlock, seed uint64, paths []string, cursor int) (int, map[string]int, int, error) {
+	type bucket struct {
+		hash uint64
+		path string
 	}
-	_ = image.Write(cursor, page)
-	return cursor, recordOffsets, next
+	buckets := make([]bucket, len(paths))
+	for i, p := range paths {
+		buckets[i] = bucket{hash: pathHash(p, seed), path: p}
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].hash == buckets[j].hash {
+			return buckets[i].path < buckets[j].path
+		}
+		return buckets[i].hash < buckets[j].hash
+	})
+
+	headerBytes := pageHeaderSize(pageTypeFile, clusters, false)
+	clusterType := clusters.PickFileCluster(indexHeaderSize+len(paths)*bucketSize, headerBytes)
+	pageSize := clusters.PageSizeBytes(pageTypeFile, clusterType)
+	firstCap := pageSize - headerBytes - indexHeaderSize
+	contCap := pageSize - pageHeaderSize(pageTypeFile, clusters, true)
+	if firstCap < bucketSize || contCap < bucketSize {
+		return 0, nil, 0, fmt.Errorf("invalid index page size %d", pageSize)
+	}
+
+	indexOff := cursor
+	pageCount := indexPageCount(len(buckets)*bucketSize, firstCap, contCap)
+	recordCursor := cursor + pageCount*pageSize
+	recordOffsets := map[string]int{}
+	bucketBlob := make([]byte, 0, len(buckets)*bucketSize)
+	for _, b := range buckets {
+		recordOffsets[b.path] = recordCursor
+		bucketBlob = append(bucketBlob, packU64le(b.hash)...)
+		bucketBlob = append(bucketBlob, packU64le(uint64(recordCursor))...)
+		recordCursor += 40 + len(b.path)
+	}
+
+	minHash := uint64(0)
+	maxHash := uint64(0)
+	if len(buckets) > 0 {
+		minHash = buckets[0].hash
+		maxHash = buckets[len(buckets)-1].hash
+	}
+	header := append(packU8(typeIndexSortedHash), 0, 0, 0)
+	header = append(header, packU64le(seed)...)
+	header = append(header, packU64le(uint64(len(paths)))...)
+	header = append(header, packU64le(minHash)...)
+	header = append(header, packU64le(maxHash)...)
+
+	chunks := splitIndexBlob(bucketBlob, firstCap, contCap)
+	pageCount = len(chunks)
+	for i, chunk := range chunks {
+		off := indexOff + i*pageSize
+		next := 0
+		if i+1 < pageCount {
+			next = indexOff + (i+1)*pageSize
+		}
+		var page []byte
+		var err error
+		if i == 0 {
+			content := append(append([]byte{}, header...), chunk...)
+			page, err = encodeFirstPage(pageTypeFile, clusterType, clusters, next, content)
+		} else {
+			page, err = encodeContinuationPage(indexOff, clusters, pageTypeFile, clusterType, next, chunk)
+		}
+		if err != nil {
+			return 0, nil, 0, err
+		}
+		if err := image.Write(off, page); err != nil {
+			return 0, nil, 0, err
+		}
+	}
+	return indexOff, recordOffsets, recordCursor, nil
+}
+
+func indexPageCount(blobLen, firstCap, contCap int) int {
+	if blobLen <= firstCap {
+		return 1
+	}
+	remain := blobLen - firstCap
+	return 1 + (remain+contCap-1)/contCap
+}
+
+func splitIndexBlob(blob []byte, firstCap, contCap int) [][]byte {
+	if len(blob) == 0 {
+		return [][]byte{nil}
+	}
+	var chunks [][]byte
+	take := firstCap
+	if take > len(blob) {
+		take = len(blob)
+	}
+	chunks = append(chunks, blob[:take])
+	blob = blob[take:]
+	for len(blob) > 0 {
+		take = contCap
+		if take > len(blob) {
+			take = len(blob)
+		}
+		chunks = append(chunks, blob[:take])
+		blob = blob[take:]
+	}
+	return chunks
 }
 
 func writeIndexRecord(image *Image, offset int, path string, pageOffsets map[string]int, innerOffsets map[string]uint64, seed uint64) {

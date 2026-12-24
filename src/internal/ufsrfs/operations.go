@@ -194,9 +194,9 @@ func ResolvePath(
 			if entry := hydrateFromChild(image, clusters, *viaIndex); entry != nil {
 				return entry
 			}
-		} else {
-			invalidateIndex(image, &sb, indexTrusted, allowWrite)
 		}
+		// Промах индекса не обнуляет его: иначе первая же запись нового
+		// runtime-файла переводила все последующие include на обход дерева.
 	}
 
 	return resolveViaTree(image, sb, clusters, internalPath)
