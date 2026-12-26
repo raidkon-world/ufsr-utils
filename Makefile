@@ -2,7 +2,7 @@
 
 BIN := bin
 TOOLS := ufsr ufcat ufls
-VERSION := $(shell cat VERSION 2>/dev/null || echo dev)
+VERSION := $(shell cat version.txt 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X github.com/raidkon-world/ufsr-utils/version.Version=$(VERSION)
 
 test: testdata
