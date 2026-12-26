@@ -18,13 +18,12 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.22"
-          cache-dependency-path: src/go.sum
+          cache-dependency-path: go.sum
 
       - name: Generate test fixture
         run: make testdata
 
       - name: Test
-        working-directory: src
         env:
           GOWORK: off
         run: |
@@ -32,7 +31,6 @@ jobs:
           go test ./cmd/ufsr/... ./cmd/ufcat/... ./cmd/ufls/... ./ufsr/... ./internal/codec/... -coverprofile=coverage.out -covermode=atomic
 
       - name: Check coverage
-        working-directory: src
         run: |
           pct=$(go tool cover -func=coverage.out | tail -1 | awk '{print $3}' | tr -d '%')
           echo "total coverage: ${pct}%"
@@ -55,13 +53,12 @@ jobs:
           go-version: "1.22"
 
       - name: Build binaries
-        working-directory: src
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           GOWORK: off
         run: |
-          VERSION=$(tr -d '[:space:]' < ../VERSION)
+          VERSION=$(tr -d '[:space:]' < VERSION)
           mkdir -p dist
           for cmd in ufsr ufcat ufls; do
             GOOS=$GOOS GOARCH=$GOARCH go build -trimpath \
@@ -74,7 +71,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ufsr-utils-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: src/dist/*
+          path: dist/*
           if-no-files-found: error
 
   release:
@@ -126,7 +123,7 @@ jobs:
           OUT="${ROOT}/release-assets"
           LDFLAGS="-s -w -X github.com/raidkon-world/ufsr-utils/version.Version=${VERSION}"
           mkdir -p "${OUT}"
-          cd "${ROOT}/src"
+          cd "${ROOT}"
           for goos in linux darwin; do
             for goarch in amd64 arm64; do
               bundle="ufsr-utils_${VERSION}_${goos}_${goarch}"
@@ -141,6 +138,33 @@ jobs:
               rm -rf "${dir}"
             done
           done
+          # Go-модуль: исходники в раскладке, которую понимает `go get`.
+          #
+          # Зачем. Воркер codeguard импортирует
+          # github.com/raidkon-world/ufsr-utils/ufsr, и подключить его можно
+          # только двумя способами: `replace` на локальный сабмодуль (нужен
+          # клон дерева) или версия из модульного прокси. Без публикации
+          # модуля сабмодуль остаётся обязательным, и сборка воркера зависит
+          # от того, выкачан ли он.
+          #
+          # `go mod download` берёт из тега репозитория zip, собранный
+          # goproxy-сервером; GitHub сам модульный прокси не даёт. Поэтому
+          # кладём рядом архив src и файл-описание — их можно разложить в
+          # локальный прокси или скачать вручную.
+          MOD="github.com/raidkon-world/ufsr-utils"
+          (cd "${ROOT}" && tar -czf "${OUT}/ufsr-utils_${VERSION}_module-src.tar.gz" .)
+          {
+            echo "module ${MOD}"
+            echo "version v${VERSION}"
+            echo "source ufsr-utils_${VERSION}_module-src.tar.gz"
+            echo "// Чтобы подключить без сабмодуля:"
+            echo "//   1. распакуйте архив в каталог"
+            echo "//   2. в go.mod: require ${MOD} v${VERSION}"
+            echo "//   3. replace ${MOD} => <каталог>"
+            echo "// Либо разложите в GOPROXY по пути"
+            echo "//   ${MOD}/@v/v${VERSION}.zip и .info"
+          } > "${OUT}/ufsr-utils_${VERSION}_module.txt"
+
           (cd "${OUT}" && sha256sum *.tar.gz > SHA256SUMS)
 
       - name: Publish GitHub release
